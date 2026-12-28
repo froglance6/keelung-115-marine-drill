@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase';
-import { CN_STAGE_NUMS, INJECT_CARDS, ROLE_MAP, STAGES } from '../data/drillData';
+import { INJECT_CARDS, ROLE_MAP, STAGES } from '../data/drillData';
 import type {
   ActiveInjectRecord,
   DrillEvent,
@@ -9,15 +9,17 @@ import type {
   ResponsePayload,
   RoleId,
   ScenarioId,
+  ScriptStep,
 } from '../types/drill';
 import {
   cloneBundle,
   getOrCreateLocalBundle,
   localClearInjects,
+  localDispatchScriptStep,
   localJoinParticipant,
   localResetRoom,
-  localResolveDrill,
-  localSetStageAndRound,
+  localReturnToStandby,
+  localSendCustomFollowUp,
   localSubmitResponse,
   localTriggerInject,
 } from './localFallbackStore';
@@ -56,7 +58,6 @@ export async function ensureRoom(rawRoomCode: string): Promise<DrillRoom> {
 
     if (fetchErr) throw fetchErr;
     if (existing) {
-      // Force legacy rooms to 115 scenario cleanly
       if (existing.scenario_id !== '115') {
         const { data: updated } = await withTimeout(
           supabase
@@ -79,11 +80,12 @@ export async function ensureRoom(rawRoomCode: string): Promise<DrillRoom> {
           scenario_id: '115',
           current_stage: 0,
           current_round: 1,
-          pushed_roles: STAGES[0].defaultTargetRoles115,
+          pushed_roles: [],
           active_injects: [],
           oil_spread_level: 1.0,
           eta_shore_minutes: 45,
           status: 'lobby',
+          commander_note: '',
         })
         .select()
         .single()
@@ -101,10 +103,10 @@ export async function ensureRoom(rawRoomCode: string): Promise<DrillRoom> {
       room_code: roomCode,
       event_type: 'room_created',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
+      actor_name: '環保局（總指揮）',
       stage: 0,
       title: `兵棋推演大廳開啟（房間 ${roomCode}｜演練前報到待機中）`,
-      detail: '大武崙外海監測正常，請各單位掃描 QR Code 報到就位，待指揮官按下「開始演練」啟動第一階段。',
+      detail: '大武崙外海監測正常，請各單位掃描 QR Code 報到就位，待總指揮點擊「開始演練・發布 10:00 狀況」。',
     });
 
     return created as DrillRoom;
@@ -147,7 +149,7 @@ export async function fetchRoomSnapshot(roomCode: string): Promise<{
           .select('*')
           .eq('room_code', code)
           .order('created_at', { ascending: false })
-          .limit(250),
+          .limit(300),
       ])
     );
 
@@ -191,31 +193,36 @@ export async function logEvent(params: {
   }
 }
 
-export async function setStageAndRound(
+/**
+ * 總指揮推播單一腳本對話節點（情境發布 / 點名單位提問 / 任務下達 / 階段確認）
+ */
+export async function dispatchScriptStep(
   roomCode: string,
-  stage: number,
-  round: number,
-  pushedRoles: RoleId[],
-  wasLobby = false
+  step: ScriptStep,
+  customText?: string
 ) {
   const code = sanitizeRoomCode(roomCode);
   if (usingLocalMode) {
-    localSetStageAndRound(code, stage, round, pushedRoles);
+    localDispatchScriptStep(code, step, customText);
     return;
   }
 
+  const finalText = (customText ?? step.commanderText).trim() || step.commanderText;
+  const isEdited = finalText !== step.commanderText;
+  const isFinalEnd = step.id === 's6-7';
+
   try {
-    const status = stage === 0 ? 'lobby' : 'active';
     const patch: Record<string, unknown> = {
-      current_stage: stage,
-      current_round: round,
-      pushed_roles: pushedRoles,
-      status,
+      current_stage: step.stage,
+      current_round: step.stepNum,
+      pushed_roles: step.targetRoles,
+      status: isFinalEnd ? 'resolved' : 'active',
+      commander_note: isEdited ? `STEP::${finalText}` : '',
     };
-    if (stage === 0) {
+    if (isFinalEnd) {
       patch.active_injects = [];
-      patch.oil_spread_level = 1.0;
-      patch.eta_shore_minutes = 45;
+      patch.oil_spread_level = 0.35;
+      patch.eta_shore_minutes = 0;
     }
 
     const { error } = await withTimeout(
@@ -223,44 +230,52 @@ export async function setStageAndRound(
     );
     if (error) throw error;
 
-    const stageDef = stage >= 1 ? STAGES[stage - 1] : null;
-    const roleNames = pushedRoles.map((r) => ROLE_MAP[r]?.shortName || r).join('、');
+    const stageTitle = STAGES[step.stage - 1]?.title || `第 ${step.stage} 階段`;
     await logEvent({
       room_code: code,
-      event_type: round === 1 ? 'stage_changed' : 'question_pushed',
+      event_type: isFinalEnd
+        ? 'drill_resolved'
+        : step.kind === 'broadcast'
+        ? 'stage_changed'
+        : 'question_pushed',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
-      stage,
-      title:
-        stage === 0
-          ? '返回演練前待機大廳'
-          : wasLobby
-          ? `【正式開始演練】進入 ${stageDef!.title}`
-          : round === 1
-          ? `推進至 ${stageDef!.title}（${stageDef!.timeRange}）`
-          : `推播階段${CN_STAGE_NUMS[stage - 1]} 第 ${round} 回合專屬任務卡`,
-      detail:
-        stage === 0
-          ? '海面清空，等待指揮官重新點擊「開始演練」。'
-          : `推播對象：${roleNames || '全體單位'}`,
-      metadata: { stage, round, pushedRoles },
+      actor_name: step.speakerLabel,
+      stage: step.stage,
+      title: step.targetDisplayName
+        ? `【${step.messageTypeLabel} ${step.scriptTime}】→ ${step.targetDisplayName}`
+        : `【${step.messageTypeLabel} ${step.scriptTime}】${stageTitle}`,
+      detail: finalText,
+      metadata: {
+        stepId: step.id,
+        stepNum: step.stepNum,
+        kind: step.kind,
+        scriptTime: step.scriptTime,
+        messageTypeLabel: step.messageTypeLabel,
+        targetRoles: step.targetRoles,
+        targetDisplayName: step.targetDisplayName || '',
+        photoHint: step.photoHint || '',
+      },
     });
   } catch {
     usingLocalMode = true;
-    localSetStageAndRound(code, stage, round, pushedRoles);
+    localDispatchScriptStep(code, step, customText);
   }
 }
 
-export async function pushQuestionToRoles(
+/**
+ * 總指揮於演練中途針對特定單位發送「進一步追問」
+ */
+export async function sendCustomFollowUp(
   roomCode: string,
-  stage: number,
-  round: number,
-  targetRoles: RoleId[],
-  note?: string
+  currentStage: number,
+  targetRole: RoleId,
+  questionText: string
 ) {
   const code = sanitizeRoomCode(roomCode);
+  const clean = questionText.trim();
+  if (!clean) return;
   if (usingLocalMode) {
-    localSetStageAndRound(code, stage, round, targetRoles, note ?? '');
+    localSendCustomFollowUp(code, targetRole, clean);
     return;
   }
 
@@ -269,29 +284,71 @@ export async function pushQuestionToRoles(
       supabase
         .from('kl_drill_rooms')
         .update({
-          current_stage: stage,
-          current_round: round,
-          pushed_roles: targetRoles,
-          commander_note: note ?? '',
+          pushed_roles: [targetRole],
+          commander_note: `CUSTOM::${clean}`,
         })
         .eq('room_code', code)
     );
     if (error) throw error;
-    const roleNames = targetRoles.map((r) => ROLE_MAP[r]?.shortName || r).join('、');
-    const stageLabel = stage === 0 ? '待機' : `階段${CN_STAGE_NUMS[stage - 1]}`;
+
+    const roleName = ROLE_MAP[targetRole]?.shortName || targetRole;
     await logEvent({
       room_code: code,
       event_type: 'question_pushed',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
-      stage,
-      title: `推播專屬任務卡（${stageLabel} 第 ${round} 回合）`,
-      detail: `指定單位：${roleNames}${note ? `｜指揮官廣播：${note}` : ''}`,
-      metadata: { stage, round, targetRoles },
+      actor_name: '環保局（總指揮）',
+      stage: currentStage,
+      title: `【進一步提問】→ ${roleName}`,
+      detail: clean,
+      metadata: {
+        isCustomFollowUp: true,
+        kind: 'qa',
+        messageTypeLabel: '進一步提問',
+        targetRoles: [targetRole],
+        targetDisplayName: roleName,
+      },
     });
   } catch {
     usingLocalMode = true;
-    localSetStageAndRound(code, stage, round, targetRoles, note ?? '');
+    localSendCustomFollowUp(code, targetRole, clean);
+  }
+}
+
+export async function returnToStandby(roomCode: string) {
+  const code = sanitizeRoomCode(roomCode);
+  if (usingLocalMode) {
+    localReturnToStandby(code);
+    return;
+  }
+  try {
+    const { error } = await withTimeout(
+      supabase
+        .from('kl_drill_rooms')
+        .update({
+          current_stage: 0,
+          current_round: 1,
+          pushed_roles: [],
+          active_injects: [],
+          oil_spread_level: 1.0,
+          eta_shore_minutes: 45,
+          status: 'lobby',
+          commander_note: '',
+        })
+        .eq('room_code', code)
+    );
+    if (error) throw error;
+    await logEvent({
+      room_code: code,
+      event_type: 'stage_changed',
+      actor_role: 'epa_cmd',
+      actor_name: '環保局（總指揮）',
+      stage: 0,
+      title: '返回演練前報到待機大廳',
+      detail: '海面清空，等待總指揮重新點擊「開始演練・發布 10:00 狀況」。',
+    });
+  } catch {
+    usingLocalMode = true;
+    localReturnToStandby(code);
   }
 }
 
@@ -334,11 +391,18 @@ export async function triggerInject(room: DrillRoom, injectId: string) {
       room_code: room.room_code,
       event_type: 'inject_triggered',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
+      actor_name: '環保局（總指揮）',
       stage: room.current_stage,
-      title: `【突發狀況注入 ${card.code}】${card.title}`,
-      detail: `手機端已切換至緊急備援處置流程｜${card.description115}（擴散 ${maxSpread}x｜預估觸岸 ${minEta} 分鐘）`,
-      metadata: { injectId, maxSpread, minEta },
+      title: `【突發狀況通報 ${card.code}】${card.title}`,
+      detail: card.commanderPrompt,
+      metadata: {
+        injectId,
+        kind: 'inject',
+        messageTypeLabel: '突發狀況',
+        targetRoles: card.impactedRoles,
+        maxSpread,
+        minEta,
+      },
     });
   } catch {
     usingLocalMode = true;
@@ -368,49 +432,15 @@ export async function clearInjects(room: DrillRoom) {
       room_code: room.room_code,
       event_type: 'inject_cleared',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
+      actor_name: '環保局（總指揮）',
       stage: room.current_stage,
-      title: '突發狀況警報解除，油膜控制回歸正常監控',
-      detail: '指揮官確認各單位備援處置到位，手機端恢復標準階段任務卡。',
+      title: '突發狀況警報解除，回歸正常演練節奏',
+      detail: '總指揮確認各單位突發應變處置到位，解除紅色警報。',
+      metadata: { kind: 'confirm', messageTypeLabel: '警報解除' },
     });
   } catch {
     usingLocalMode = true;
     localClearInjects(room.room_code);
-  }
-}
-
-export async function resolveDrill(room: DrillRoom) {
-  if (usingLocalMode) {
-    localResolveDrill(room.room_code);
-    return;
-  }
-
-  try {
-    const { error } = await withTimeout(
-      supabase
-        .from('kl_drill_rooms')
-        .update({
-          current_stage: 6,
-          status: 'resolved',
-          active_injects: [],
-          oil_spread_level: 0.35,
-          eta_shore_minutes: 0,
-        })
-        .eq('room_code', room.room_code)
-    );
-    if (error) throw error;
-    await logEvent({
-      room_code: room.room_code,
-      event_type: 'drill_resolved',
-      actor_role: 'epa_cmd',
-      actor_name: '指揮官',
-      stage: 6,
-      title: '正式宣布海洋油污染狀況解除、演練結案',
-      detail: '各單位完成最終巡查無新增油污，解除警戒並通知漁船復航，器材歸建暖暖貨櫃屋。',
-    });
-  } catch {
-    usingLocalMode = true;
-    localResolveDrill(room.room_code);
   }
 }
 
@@ -436,7 +466,7 @@ export async function resetRoom(roomCode: string) {
           scenario_id: '115',
           current_stage: 0,
           current_round: 1,
-          pushed_roles: STAGES[0].defaultTargetRoles115,
+          pushed_roles: [],
           active_injects: [],
           oil_spread_level: 1.0,
           eta_shore_minutes: 45,
@@ -450,10 +480,10 @@ export async function resetRoom(roomCode: string) {
       room_code: code,
       event_type: 'drill_reset',
       actor_role: 'epa_cmd',
-      actor_name: '指揮官',
+      actor_name: '環保局（總指揮）',
       stage: 0,
-      title: '重置演練房間狀態與回報紀錄',
-      detail: '已返回演練前報到待機大廳，等待指揮官按下「開始演練」。',
+      title: '重置演練房間狀態與對話紀錄',
+      detail: '已返回演練前報到待機大廳，等待總指揮點擊「開始演練・發布 10:00 狀況」。',
     });
   } catch {
     usingLocalMode = true;
@@ -501,7 +531,7 @@ export async function joinRoomAsParticipant(params: {
       actor_name: cleanName,
       stage: room.current_stage,
       title: `${role.shortName}－${cleanName} 已掃碼報到`,
-      detail: `鎖定權限角色：${role.name}`,
+      detail: `已加入演練群組（身分：${role.name}）`,
     });
     return data as DrillParticipant;
   } catch {
@@ -551,30 +581,6 @@ export async function submitUnitResponse(params: {
     );
     if (error) throw error;
 
-    const summaryParts: string[] = [];
-    if (params.payload.platformReported) {
-      summaryParts.push(
-        `已模擬上傳海保署「海洋環境管理平台」通報單（${params.payload.platformCaseName || '海洋油污染測試通報'}）`
-      );
-    }
-    if (params.payload.selectedOptionLabels?.length) {
-      summaryParts.push(`決策：${params.payload.selectedOptionLabels.join('；')}`);
-    }
-    if (params.payload.checkedInventoryIds) {
-      summaryParts.push(`暖暖貨櫃屋點檢已勾選 ${params.payload.checkedInventoryIds.length} 項`);
-    }
-    if (params.payload.fields) {
-      const fieldStr = Object.entries(params.payload.fields)
-        .filter(([, v]) => v && v.trim())
-        .map(([, v]) => v)
-        .join('、');
-      if (fieldStr) summaryParts.push(`填報：${fieldStr}`);
-    }
-    if (params.payload.photoUploaded) {
-      summaryParts.push('已附現場回報照片');
-    }
-
-    const stageCn = CN_STAGE_NUMS[Math.max(0, Math.min(5, params.stage - 1))];
     await logEvent({
       room_code: code,
       event_type: params.warningMessage ? 'warning_triggered' : 'response_submitted',
@@ -582,15 +588,16 @@ export async function submitUnitResponse(params: {
       actor_name: params.participantName,
       stage: params.stage,
       title: params.warningMessage
-        ? params.payload.checkedInventoryIds
-          ? `【延誤警告】${role.shortName}（${params.participantName}）點檢缺漏關鍵器材`
-          : `【決策偏誤警告】${role.shortName}（${params.participantName}）選擇了高風險／延誤選項`
+        ? `【資材缺漏提醒】${role.shortName}（${params.participantName}）回報`
         : params.payload.isInjectResponse
-        ? `【突發備援完成】${role.shortName}（${params.participantName}）已回報正確備援方案`
-        : `${role.shortName}（${params.participantName}）完成階段${stageCn}正確回報`,
-      detail: params.warningMessage || summaryParts.join('｜') || params.taskTitle,
+        ? `【突發應變回覆】${role.shortName}（${params.participantName}）`
+        : params.payload.isCustomFollowUp
+        ? `【追問回覆】${role.shortName}（${params.participantName}）`
+        : `【單位回覆】${role.shortName}（${params.participantName}）`,
+      detail: params.payload.replyText || params.taskTitle,
       metadata: {
         taskId: params.taskId,
+        stepId: params.payload.stepId,
         round: params.roundNum,
         warning: params.warningMessage || null,
       },

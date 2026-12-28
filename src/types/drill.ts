@@ -19,6 +19,27 @@ export interface RoleDefinition {
   iconName: 'shield' | 'hard-hat' | 'anchor' | 'radio' | 'ship' | 'truck';
 }
 
+export type ScriptStepKind = 'broadcast' | 'qa' | 'multi_confirm' | 'confirm';
+
+export interface ScriptStep {
+  id: string;
+  stage: number;
+  stepNum: number;
+  kind: ScriptStepKind;
+  scriptTime: string;
+  replyTime?: string;
+  messageTypeLabel: string;
+  speakerLabel: string;
+  commanderText: string;
+  targetRoles: RoleId[];
+  targetDisplayName?: string;
+  replyTemplates?: Partial<Record<RoleId, string>>;
+  photoHint?: string;
+  enablePlatformReport?: boolean;
+  enableInventoryChecklist?: boolean;
+  mapNote?: string;
+}
+
 export interface StageDefinition {
   stage: number;
   timeRange: string;
@@ -37,45 +58,14 @@ export interface InventoryItem {
   critical: boolean;
 }
 
-export interface FieldInputSpec {
-  id: string;
-  label: string;
-  placeholder: string;
-  unit?: string;
-  defaultValue?: string;
-}
-
-export interface TaskOption {
-  id: string;
-  label: string;
-  detail: string;
-  isCorrect: boolean;
-}
-
-export interface UnitTask {
-  id: string;
-  stage: number;
-  round: number;
-  roleId: RoleId;
-  scriptTime?: string;
-  isInjectTask?: boolean;
-  title: string;
-  prompt115: string;
-  inputType: 'single' | 'checklist';
-  options?: TaskOption[];
-  fields?: FieldInputSpec[];
-  enablePhotoUpload?: boolean;
-  photoHint?: string;
-  enablePlatformReport?: boolean;
-  sopHint: string;
-}
-
 export interface InjectCard {
   id: string;
   code: string;
   title: string;
   severity: 'high' | 'critical';
   description115: string;
+  commanderPrompt: string;
+  replyTemplate: string;
   impactedRoles: RoleId[];
   requiredAction: string;
   spreadMultiplier: number;
@@ -167,19 +157,24 @@ export interface DrillParticipant {
 }
 
 export interface ResponsePayload {
-  selectedOptionIds?: string[];
-  selectedOptionLabels?: string[];
-  isCorrectDecision?: boolean;
+  replyText?: string;
+  stepId?: string;
+  scriptTime?: string;
+  messageTypeLabel?: string;
   isInjectResponse?: boolean;
+  isCustomFollowUp?: boolean;
+  isProactiveReport?: boolean;
   checkedInventoryIds?: string[];
   missingCriticalNames?: string[];
-  fields?: Record<string, string>;
-  note?: string;
   photoUploaded?: boolean;
   photoCaption?: string;
   photoTimestamp?: string;
   platformReported?: boolean;
   platformCaseName?: string;
+  // Backward-compatible optional fields
+  selectedOptionLabels?: string[];
+  fields?: Record<string, string>;
+  note?: string;
 }
 
 export interface DrillResponse {

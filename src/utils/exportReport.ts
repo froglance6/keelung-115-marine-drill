@@ -1,4 +1,4 @@
-import { CN_STAGE_NUMS, PROJECT_META, ROLE_MAP, SCENARIOS, STAGES } from '../data/drillData';
+import { CN_STAGE_NUMS, PROJECT_META, ROLE_MAP, SCENARIOS } from '../data/drillData';
 import type { DrillEvent, DrillParticipant, DrillResponse, DrillRoom } from '../types/drill';
 
 function formatTaipeiTime(iso: string): string {
@@ -40,76 +40,115 @@ function triggerDownload(filename: string, content: string, mimeType: string) {
   URL.revokeObjectURL(url);
 }
 
+interface UnifiedLogRow {
+  timestamp: string;
+  stage: number;
+  speaker: string;
+  msgType: string;
+  content: string;
+  remark: string;
+}
+
+function buildUnifiedDialogueLog(events: DrillEvent[], responses: DrillResponse[]): UnifiedLogRow[] {
+  const rows: UnifiedLogRow[] = [];
+
+  for (const ev of events) {
+    if (ev.event_type === 'response_submitted' || ev.event_type === 'warning_triggered') {
+      continue; // Rendered from responses for richer remarks
+    }
+    const meta = (ev.metadata || {}) as Record<string, unknown>;
+    const msgType =
+      typeof meta.messageTypeLabel === 'string' && meta.messageTypeLabel
+        ? meta.messageTypeLabel
+        : ev.event_type === 'participant_joined'
+        ? '掃碼報到'
+        : ev.event_type === 'drill_resolved'
+        ? '推演結束'
+        : ev.event_type === 'inject_triggered'
+        ? '突發狀況'
+        : '系統事件';
+    const remarkParts: string[] = [];
+    if (typeof meta.targetDisplayName === 'string' && meta.targetDisplayName) {
+      remarkParts.push(`對象：${meta.targetDisplayName}`);
+    }
+    if (typeof meta.photoHint === 'string' && meta.photoHint) {
+      remarkParts.push(`附圖：${meta.photoHint}`);
+    }
+    rows.push({
+      timestamp: ev.created_at,
+      stage: ev.stage,
+      speaker: ev.actor_name,
+      msgType,
+      content: ev.detail || ev.title,
+      remark: remarkParts.join('｜'),
+    });
+  }
+
+  for (const res of responses) {
+    const roleLabel = ROLE_MAP[res.role_id]?.shortName || res.role_id;
+    const remarks: string[] = [];
+    if (res.payload.platformReported) {
+      remarks.push(`已上傳海保署海洋環境管理平台（${res.payload.platformCaseName || '測試通報'}）`);
+    }
+    if (res.payload.checkedInventoryIds) {
+      remarks.push(`暖暖貨櫃屋已點檢 ${res.payload.checkedInventoryIds.length} 項`);
+    }
+    if (res.payload.photoUploaded) {
+      remarks.push(`附現場照片：${res.payload.photoCaption || '現場回報'}`);
+    }
+    if (res.warning_message) {
+      remarks.push(`⚠ ${res.warning_message}`);
+    }
+    const content =
+      res.payload.replyText ||
+      res.payload.selectedOptionLabels?.join('；') ||
+      res.task_title;
+    rows.push({
+      timestamp: res.submitted_at,
+      stage: res.stage,
+      speaker: `${roleLabel}（${res.participant_name}）`,
+      msgType: res.payload.isInjectResponse
+        ? '突發回覆'
+        : res.payload.isCustomFollowUp
+        ? '追問回覆'
+        : res.payload.isProactiveReport
+        ? '補充回報'
+        : '回覆',
+      content,
+      remark: remarks.join('｜'),
+    });
+  }
+
+  rows.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  return rows;
+}
+
 export function exportDrillCsv(
   room: DrillRoom,
   participants: DrillParticipant[],
   responses: DrillResponse[],
   events: DrillEvent[]
 ) {
+  const unified = buildUnifiedDialogueLog(events, responses);
   const rows: string[][] = [
-    ['紀錄類型', '時間（台北時間）', '階段', '回合', '單位角色', '人員姓名', '標題／任務', '決策與回報內容', '延誤／異常警告'],
+    ['時間（台北時間）', '階段', '發言單位／人員', '訊息類型', '訊息內容', '備註（照片／通報／點檢）'],
   ];
 
-  const sortedEvents = [...events].reverse();
-  for (const ev of sortedEvents) {
-    const roleLabel =
-      ev.actor_role in ROLE_MAP
-        ? ROLE_MAP[ev.actor_role as keyof typeof ROLE_MAP].shortName
-        : ev.actor_role;
+  for (const item of unified) {
     rows.push([
-      '時間軸事件',
-      formatTaipeiTime(ev.created_at),
-      stageLabel(ev.stage),
-      '-',
-      roleLabel,
-      ev.actor_name,
-      ev.title,
-      ev.detail,
-      ev.event_type === 'warning_triggered' ? ev.detail : '',
-    ]);
-  }
-
-  const sortedResponses = [...responses].reverse();
-  for (const res of sortedResponses) {
-    const roleLabel = ROLE_MAP[res.role_id]?.shortName || res.role_id;
-    const parts: string[] = [];
-    if (res.payload.platformReported) {
-      parts.push(`海保署平台通報：已模擬上傳（${res.payload.platformCaseName || '海洋油污染測試'}）`);
-    }
-    if (res.payload.selectedOptionLabels?.length) {
-      parts.push(`選項：${res.payload.selectedOptionLabels.join(' / ')}`);
-    }
-    if (res.payload.checkedInventoryIds) {
-      parts.push(`暖暖貨櫃屋已點檢 ${res.payload.checkedInventoryIds.length} 項`);
-    }
-    if (res.payload.fields) {
-      const f = Object.entries(res.payload.fields)
-        .filter(([, v]) => v)
-        .map(([, v]) => v)
-        .join('; ');
-      if (f) parts.push(`填報：${f}`);
-    }
-    if (res.payload.photoUploaded) {
-      parts.push(`現場照片：已上傳（${res.payload.photoCaption || '現場回報'}）`);
-    }
-
-    rows.push([
-      '單位決策回報',
-      formatTaipeiTime(res.submitted_at),
-      stageLabel(res.stage),
-      `第 ${res.round_num} 回合`,
-      roleLabel,
-      res.participant_name,
-      res.task_title,
-      parts.join(' | '),
-      res.warning_message || '',
+      formatTaipeiTime(item.timestamp),
+      stageLabel(item.stage),
+      item.speaker,
+      item.msgType,
+      item.content,
+      item.remark,
     ]);
   }
 
   const csvBody = rows.map((r) => r.map(escapeCsvCell).join(',')).join('\r\n');
   const stamp = new Date().toISOString().slice(0, 10);
   triggerDownload(
-    `基隆115海污兵棋推演紀錄_${room.room_code}_${stamp}_共${participants.length}人.csv`,
+    `基隆115海污兵棋推演問答紀錄_${room.room_code}_${stamp}_共${participants.length}人.csv`,
     csvBody,
     'text/csv'
   );
@@ -122,10 +161,11 @@ export function exportDrillTxt(
   events: DrillEvent[]
 ) {
   const scenario = SCENARIOS['115'];
+  const unified = buildUnifiedDialogueLog(events, responses);
   const lines: string[] = [];
 
   lines.push('====================================================================');
-  lines.push(`  ${PROJECT_META.systemTitle} — 演練檢討完整紀錄報告`);
+  lines.push(`  ${PROJECT_META.systemTitle} — 一問一答推演完整檢討紀錄`);
   lines.push('====================================================================');
   lines.push(`計畫案名：${PROJECT_META.planName}`);
   lines.push(`主辦單位：${PROJECT_META.organizer}    執行單位：${PROJECT_META.executor}`);
@@ -133,18 +173,9 @@ export function exportDrillTxt(
   lines.push(`演練情境：${scenario.title}`);
   lines.push(`演練地點：${scenario.location}（${scenario.coordinateText}）`);
   lines.push(`匯出時間：${formatTaipeiTime(new Date().toISOString())}`);
-  lines.push(
-    `目前狀態：${
-      room.status === 'resolved'
-        ? '已宣布狀況解除'
-        : room.current_stage === 0
-        ? '演練前報到待機中'
-        : `${stageLabel(room.current_stage)} 進行中`
-    }`
-  );
   lines.push('');
 
-  lines.push('一、參演單位報到名單（共 ' + participants.length + ' 人）');
+  lines.push(`一、參演單位報到名單（共 ${participants.length} 人）`);
   lines.push('--------------------------------------------------------------------');
   if (participants.length === 0) {
     lines.push('  （尚無參演者報到）');
@@ -156,58 +187,19 @@ export function exportDrillTxt(
   }
   lines.push('');
 
-  lines.push('二、各階段單位決策與回報彙整（共 ' + responses.length + ' 筆）');
+  lines.push(`二、總指揮 ⇄ 各單位一問一答完整紀錄（共 ${unified.length} 筆）`);
   lines.push('--------------------------------------------------------------------');
-  const sortedResponses = [...responses].reverse();
-  if (sortedResponses.length === 0) {
-    lines.push('  （尚無回報紀錄）');
-  } else {
-    for (const stageDef of STAGES) {
-      const stageRes = sortedResponses.filter((r) => r.stage === stageDef.stage);
-      if (stageRes.length === 0) continue;
-      lines.push(`\n【${stageDef.title}（${stageDef.timeRange}）】`);
-      for (const res of stageRes) {
-        const roleShort = ROLE_MAP[res.role_id]?.shortName || res.role_id;
-        lines.push(
-          `  • [${formatTaipeiTime(res.submitted_at)}] ${roleShort}（${res.participant_name}）— ${res.task_title}（第 ${res.round_num} 回合）`
-        );
-        if (res.payload.selectedOptionLabels?.length) {
-          lines.push(`      決策選項：${res.payload.selectedOptionLabels.join('；')}`);
-        }
-        if (res.payload.checkedInventoryIds) {
-          lines.push(`      暖暖貨櫃屋點檢：已勾選 ${res.payload.checkedInventoryIds.length} 項`);
-        }
-        if (res.payload.fields && Object.keys(res.payload.fields).length > 0) {
-          const kv = Object.entries(res.payload.fields)
-            .filter(([, v]) => v)
-            .map(([, v]) => v)
-            .join('、');
-          if (kv) lines.push(`      填報數據：${kv}`);
-        }
-        if (res.payload.photoUploaded) {
-          lines.push(`      現場照片：已上傳（${res.payload.photoCaption || '模擬現場回報'}）`);
-        }
-        if (res.warning_message) {
-          lines.push(`      ⚠ 系統警告：${res.warning_message}`);
-        }
-      }
-    }
-  }
-  lines.push('');
-
-  lines.push('三、完整演練時間軸事件日誌（共 ' + events.length + ' 筆）');
-  lines.push('--------------------------------------------------------------------');
-  const sortedEvents = [...events].reverse();
-  for (const ev of sortedEvents) {
-    lines.push(`  [${formatTaipeiTime(ev.created_at)}] (${stageLabel(ev.stage)}) ${ev.title}`);
-    if (ev.detail) {
-      lines.push(`      ${ev.detail}`);
+  for (const item of unified) {
+    lines.push(`[${formatTaipeiTime(item.timestamp)}] (${stageLabel(item.stage)}) 【${item.msgType}】${item.speaker}`);
+    lines.push(`    ${item.content}`);
+    if (item.remark) {
+      lines.push(`    備註：${item.remark}`);
     }
   }
 
   const stamp = new Date().toISOString().slice(0, 10);
   triggerDownload(
-    `基隆115海污兵棋推演檢討報告_${room.room_code}_${stamp}.txt`,
+    `基隆115海污兵棋推演問答檢討報告_${room.room_code}_${stamp}.txt`,
     lines.join('\r\n'),
     'text/plain'
   );
